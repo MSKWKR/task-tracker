@@ -1,0 +1,22 @@
+# Narrow, documented Trivy exceptions (policy: knowledge/security.md —
+# single check, single path, rationale, expiry). Everything else at
+# MEDIUM+ blocks CI. Review/renew before the expiry dates.
+misconfigurations:
+  # App image repository is a placeholder (ghcr.io/OWNER/task-tracker)
+  # the operator must replace with their own registry; the chart cannot
+  # know the trusted registry in advance. Digest pinning is documented
+  # as the production control (image.digest).
+  - id: AVD-KSV-0125
+    paths:
+      - charts/task-tracker/templates/deployment.yaml
+      - charts/task-tracker/templates/cronjob-archive.yaml
+    statement: "Placeholder image repository replaced by operator; pin image.digest in production."
+    expired_at: 2027-06-15
+  # False positive: SERVER_PORT (8080) in the non-secret ConfigMap is
+  # flagged as sensitive content by key-name heuristics. Actual secrets
+  # are only ever injected from the Secret (per-workload helpers).
+  - id: AVD-KSV-01010
+    paths:
+      - charts/task-tracker/templates/configmap.yaml
+    statement: "False positive on SERVER_PORT key name; ConfigMap holds no secrets."
+    expired_at: 2027-06-15

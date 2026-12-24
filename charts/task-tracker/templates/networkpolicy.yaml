@@ -1,0 +1,105 @@
+{{- if .Values.networkPolicy.enabled }}
+# Default-deny for this release's app/migration/archive/db-init/seed pods, with explicit
+# allows. Scoped by labels so other workloads in the namespace are untouched.
+# Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "task-tracker.fullname" . }}-app
+  labels:
+    {{- include "task-tracker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "task-tracker.selectorLabels" . | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [app, migration, archive, db-init, seed]
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Only the app port. Tighten networkPolicy.ingressFrom to your ingress
+    # controller namespace/pods in production.
+    - {{- if .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml .Values.networkPolicy.ingressFrom | nindent 8 }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.config.serverPort }}
+  egress:
+    # DNS (kube-dns/CoreDNS in kube-system by convention).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if .Values.postgresql.enabled }}
+    # In-cluster PostgreSQL only.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "task-tracker.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- else }}
+    # External PostgreSQL. Narrow externalDatabase.cidrs to your endpoint.
+    - to:
+        {{- range .Values.networkPolicy.externalDatabase.cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.externalDatabase.port }}
+    {{- end }}
+    {{- if .Values.networkPolicy.allowHttpsEgress }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- if .Values.postgresql.enabled }}
+---
+# Default-deny for PostgreSQL: only app/migration/archive/db-init/seed pods may connect,
+# and it may initiate no outbound connections (replies are stateful).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "task-tracker.fullname" . }}-postgres
+  labels:
+    {{- include "task-tracker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "task-tracker.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: postgres
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "task-tracker.selectorLabels" . | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: [app, migration, archive, db-init, seed]
+      ports:
+        - protocol: TCP
+          port: 5432
+  egress: []
+{{- end }}
+{{- end }}

@@ -1,0 +1,270 @@
+# Task Tracker — single-host deployment (app + PostgreSQL).
+#
+#   sh scripts/init-env.sh        # writes .env with random secrets
+#   docker compose up -d --build  # db -> db-init (roles) -> migrate -> app
+#   docker compose --profile seed run --rm seed   # once: create the admin
+#
+# Least-privilege database roles (docker/db-init.sh, idempotent):
+#   POSTGRES_USER (bootstrap superuser) — db container + db-init only.
+#   task_tracker_migrator               — migrate service only (DDL).
+#   task_tracker_app                    — app/seed/archive only (DML).
+#   task_tracker_backup                 — backup service only (read-only).
+# The app container never receives POSTGRES_PASSWORD or ADMIN_PASSWORD:
+# each service gets an explicit environment allowlist, no env_file.
+# Done tasks are archived when a page loads; no scheduler is needed.
+# (single replica assumed — do not scale `app` with this file.)
+
+name: task-tracker
+
+x-app-env: &app-env
+  APP_NAME: ${APP_NAME:-Task Tracker}
+  APP_ENV: production
+  APP_DEBUG: "false"
+  APP_KEY: ${APP_KEY:?set APP_KEY in .env}
+  APP_URL: ${APP_URL:-http://localhost:8080}
+  DB_CONNECTION: postgres
+  SESSION_DRIVER: database
+  CACHE_STORE: database
+  SERVER_HOST: 0.0.0.0
+  SERVER_PORT: "8080"
+  # Decides which day is "today" for overdue highlighting.
+  APP_TIMEZONE: ${APP_TIMEZONE:-UTC}
+  # Address of the reverse proxy in front, see .env.example.
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-one-off-limits: &one-off-limits
+  resources:
+    limits:
+      cpus: "1.0"
+      memory: 256M
+
+x-app-hardening: &app-hardening
+  read_only: true
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=0700
+  volumes:
+    - app-storage:/app/storage
+  # The database network has no route out. Only `app` also joins `frontend`.
+  networks:
+    - backend
+  logging: *logging
+
+# The project's PostgreSQL image (docker/Dockerfile): database, role setup,
+# backup and restore. Always runs as the postgres user, never as root.
+x-db-image: &db-image
+  build:
+    context: docker
+  image: ${DB_IMAGE:-task-tracker-db:local}
+  read_only: true
+  user: "70:70"
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  networks:
+    - backend
+  logging: *logging
+
+x-db-admin-env: &db-admin-env
+  PGHOST: db
+  PGPORT: "5432"
+  PGDATABASE: ${POSTGRES_DB:-task_tracker}
+  PGUSER: ${POSTGRES_USER:-task_tracker_admin}
+  PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  MIGRATOR_USER: task_tracker_migrator
+  MIGRATOR_PASSWORD: ${MIGRATOR_PASSWORD:?set MIGRATOR_PASSWORD in .env}
+  APP_DB_USER: task_tracker_app
+  APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
+  BACKUP_DB_USER: task_tracker_backup
+  BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:?set BACKUP_DB_PASSWORD in .env}
+
+services:
+  app:
+    build:
+      context: .
+    image: ${APP_IMAGE:-task-tracker:local}
+    restart: unless-stopped
+    <<: *app-hardening
+    networks:
+      - frontend
+      - backend
+    environment:
+      <<: *app-env
+      # App role only (DML). Password must be URL-safe (see .env.example).
+      DATABASE_URL: postgres://task_tracker_app:${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}@db:5432/${POSTGRES_DB:-task_tracker}
+    ports:
+      # Loopback by default; front with a TLS reverse proxy for public use.
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/up"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+  # One-off: converge least-privilege roles as the bootstrap superuser.
+  # Runs on every `up` (idempotent; also the password-rotation path).
+  db-init:
+    <<: *db-image
+    entrypoint: ["db-init.sh"]
+    environment: *db-admin-env
+    depends_on:
+      db:
+        condition: service_healthy
+    deploy: *one-off-limits
+
+  # One-off: schema migrations as the migrator role (DDL), never as app.
+  migrate:
+    build:
+      context: .
+    image: ${APP_IMAGE:-task-tracker:local}
+    <<: *app-hardening
+    entrypoint: ["/app/task-tracker", "migrate", "--force"]
+    environment:
+      <<: *app-env
+      DATABASE_URL: postgres://task_tracker_migrator:${MIGRATOR_PASSWORD:?set MIGRATOR_PASSWORD in .env}@db:5432/${POSTGRES_DB:-task_tracker}
+    depends_on:
+      db:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    deploy: *one-off-limits
+
+  # One-off, explicit: create the admin (and optional examples).
+  #   docker compose --profile seed run --rm seed
+  # This is the only service that receives ADMIN_PASSWORD.
+  seed:
+    profiles: ["seed"]
+    build:
+      context: .
+    image: ${APP_IMAGE:-task-tracker:local}
+    <<: *app-hardening
+    entrypoint: ["/app/task-tracker", "db:seed", "--force"]
+    environment:
+      <<: *app-env
+      DATABASE_URL: postgres://task_tracker_app:${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}@db:5432/${POSTGRES_DB:-task_tracker}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@example.com}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+      SEED_EXAMPLES: ${SEED_EXAMPLES:-false}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    deploy: *one-off-limits
+
+  # Daily backups into the db-backups volume; unhealthy when the newest one
+  # is more than 26 hours old. Same disk as the database, so copy them
+  # elsewhere too: knowledge/deployment.md, "Backup and restore".
+  #   docker compose exec backup backup.sh once     # now, e.g. before upgrades
+  backup:
+    <<: *db-image
+    restart: unless-stopped
+    init: true
+    entrypoint: ["backup.sh"]
+    command: ["loop"]
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: ${POSTGRES_DB:-task_tracker}
+      PGUSER: task_tracker_backup
+      PGPASSWORD: ${BACKUP_DB_PASSWORD:?set BACKUP_DB_PASSWORD in .env}
+      BACKUP_KEEP: ${BACKUP_KEEP:-30}
+    volumes:
+      - ${BACKUP_DIR:-db-backups}:/backups
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=70,gid=70,mode=0700
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "backup.sh", "healthy"]
+      interval: 5m
+      timeout: 5s
+      start_period: 2m
+      start_interval: 5s
+      retries: 1
+    deploy: *one-off-limits
+
+  # One-off, explicit: bring a backup back.
+  #   docker compose stop app backup
+  #   docker compose --profile restore run --rm restore latest
+  #   docker compose up -d
+  restore:
+    <<: *db-image
+    profiles: ["restore"]
+    entrypoint: ["restore.sh"]
+    environment: *db-admin-env
+    volumes:
+      - ${BACKUP_DIR:-db-backups}:/backups:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=70,gid=70,mode=0700
+    depends_on:
+      db:
+        condition: service_healthy
+    deploy: *one-off-limits
+
+  db:
+    <<: *db-image
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-task_tracker}
+      # Bootstrap superuser: used by this container and db-init only.
+      POSTGRES_USER: ${POSTGRES_USER:-task_tracker_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      # PostgreSQL 18+ images keep data in <mount>/18/docker, so the volume
+      # goes here and NOT at .../data (the layout before 18).
+      - db-data:/var/lib/postgresql
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,uid=70,gid=70,mode=0700
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=1m,uid=70,gid=70,mode=0755
+    # No published port: reachable only on the internal network.
+    expose:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+volumes:
+  db-data:
+  db-backups:
+  app-storage:
+
+networks:
+  frontend:
+    # A fixed subnet, so that a proxy on the host always reaches the app from
+    # the same address (its first one) and TRUSTED_PROXIES stays right.
+    ipam:
+      config:
+        - subnet: ${FRONTEND_SUBNET:-10.213.47.0/24}
+  backend:
+    # No route to/from the outside world; only app <-> db traffic.
+    internal: true

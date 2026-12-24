@@ -1,0 +1,189 @@
+# Default values for task-tracker.
+# Secrets are NEVER stored in this file/repo: create them out-of-band
+# (kubectl create secret / External Secrets / Sealed Secrets) and point
+# secrets.existingSecret at them. See NOTES.txt after install.
+
+replicaCount: 1
+
+image:
+  # Replace OWNER with your registry namespace. Pin by digest in production:
+  #   image.digest: sha256:...   (takes precedence over tag)
+  repository: ghcr.io/OWNER/task-tracker
+  tag: "" # defaults to Chart.appVersion
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  # The app never calls the Kubernetes API.
+  automountServiceAccountToken: false
+  annotations: {}
+
+# Non-secret configuration (rendered into a ConfigMap).
+config:
+  appName: "Task Tracker"
+  appEnv: production
+  appDebug: false
+  # Public URL, e.g. https://tasks.example.com (no trailing slash). The app
+  # answers only this host and its subdomains, so it must match ingress.hosts.
+  appUrl: https://tasks.example.com
+  serverHost: 0.0.0.0
+  serverPort: 8080
+  sessionDriver: database
+  cacheStore: database
+  # IANA time zone that decides which day is "today", e.g. Asia/Taipei.
+  timezone: UTC
+  # Addresses or CIDR networks (comma-separated) the Ingress controller
+  # connects from, usually the cluster's pod CIDR, e.g. "10.42.0.0/16".
+  # Without it every client shares the controller's address, and with it one
+  # login rate limit. Pair it with networkPolicy.ingressFrom.
+  trustedProxies: ""
+
+secrets:
+  # Name of a pre-created Secret holding the keys below. Required unless
+  # secrets.create is true (not recommended: values would live in Helm
+  # release history / your values file).
+  existingSecret: task-tracker-secrets
+  create: false
+  # Only used when create=true; leave empty in git, pass via --set / -f
+  # a file outside the repo. Rendering fails if any required value is empty.
+  appKey: ""
+  adminPassword: "" # only consumed by the optional seed Job
+  databaseUrl: "" # external DB only (app role, DML); ignored when postgresql.enabled
+  migratorDatabaseUrl: "" # external DB only (migrator role, DDL)
+  postgresPassword: "" # internal DB bootstrap superuser only
+  migratorPassword: "" # internal DB migrator role
+  appDbPassword: "" # internal DB app role
+  keys:
+    appKey: APP_KEY
+    adminPassword: ADMIN_PASSWORD
+    databaseUrl: DATABASE_URL
+    migratorDatabaseUrl: MIGRATOR_DATABASE_URL
+    postgresPassword: POSTGRES_PASSWORD
+    migratorPassword: MIGRATOR_PASSWORD
+    appDbPassword: APP_DB_PASSWORD
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: tasks.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: task-tracker-tls
+  #    hosts: [tasks.example.com]
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+# App storage (/app/storage: uploads/logs). Sessions/cache are in Postgres,
+# so emptyDir is acceptable; enable persistence if uploads must survive.
+persistence:
+  enabled: false
+  size: 1Gi
+  storageClass: ""
+  accessMode: ReadWriteOnce # use ReadWriteMany + a suitable class for replicas > 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 70
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+# Migration Job (Helm hook). Runs `migrate --force` with retries on
+# install/upgrade. Seeding stays a manual, explicit step (see NOTES.txt).
+migrations:
+  enabled: true
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 3600
+
+# Nightly `tasks:archive` CronJob (03:17 UTC by default).
+archive:
+  enabled: true
+  schedule: "17 3 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  backoffLimit: 2
+
+# Optional one-off seed Job (creates the admin). Enable for first install,
+# then disable and delete the Job; it is the only workload that receives
+# ADMIN_PASSWORD. App/archive/migration pods never see it.
+seed:
+  enabled: false
+  adminEmail: admin@example.com
+  examples: false
+
+networkPolicy:
+  enabled: true
+  # Restrict who may reach the app port. Empty = any source (still only the
+  # app port). Tighten to your ingress controller, e.g.:
+  #   ingressFrom:
+  #     - namespaceSelector:
+  #         matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+  ingressFrom: []
+  # External-database egress (used only when postgresql.enabled=false).
+  # Narrow this CIDR to your database endpoint(s) where possible.
+  externalDatabase:
+    cidrs:
+      - 0.0.0.0/0
+    port: 5432
+  # Allow outbound HTTPS (e.g. webhooks/SMTP-over-HTTPS). Off by default.
+  allowHttpsEgress: false
+
+# In-cluster PostgreSQL (single-instance StatefulSet). For production HA,
+# backups and PITR, prefer a managed/external database:
+#   postgresql.enabled=false + DATABASE_URL in the existing Secret.
+postgresql:
+  enabled: true
+  image:
+    # Pinned by tag + digest (verified 2026-12-24).
+    repository: postgres
+    tag: 18.7-alpine
+    digest: sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    pullPolicy: IfNotPresent
+  auth:
+    database: task_tracker
+    # Bootstrap superuser: postgres container + db-init Job only. The app
+    # never connects as this user.
+    username: task_tracker_admin
+    # Least-privilege roles converged by the db-init Job (files/db-init.sh):
+    # migrator = DDL for migrations, app = DML for the running app.
+    migratorUsername: task_tracker_migrator
+    appUsername: task_tracker_app
+    # Passwords come from secrets (POSTGRES_PASSWORD / MIGRATOR_PASSWORD /
+    # APP_DB_PASSWORD). Role passwords must be URL-safe (letters/digits/-/_):
+    # they are interpolated into DATABASE_URL.
+  persistence:
+    size: 10Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi

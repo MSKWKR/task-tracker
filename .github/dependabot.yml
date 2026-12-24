@@ -1,0 +1,79 @@
+# Weekly, grouped dependency updates. Security updates are opened by
+# Dependabot immediately regardless of this schedule (enable Dependabot
+# alerts + security updates in repo Settings > Code security).
+# A 7-day cooldown lets freshly published (potentially compromised)
+# releases be caught/yanked before we adopt them; security fixes bypass it.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      cargo-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+
+  # Base images of the app and database images (tag + digest pins).
+  - package-ecosystem: docker
+    directories: ["/", "/docker"]
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      docker-images:
+        patterns: ["*"]
+
+  # SHA-pinned actions in .github/workflows (bump comment stays in sync).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # Image references inside the Helm chart values/templates.
+  - package-ecosystem: helm
+    directory: /charts/task-tracker
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      helm-images:
+        patterns: ["*"]

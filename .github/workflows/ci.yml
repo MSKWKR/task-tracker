@@ -1,0 +1,359 @@
+# CI for the public task-tracker repo (GitHub Free, standard Linux runners).
+#
+# Security notes:
+# - Top-level permissions are read-only; no job needs write access, so fork
+#   PRs cannot mutate the repo, packages, or releases from CI.
+# - Every third-party action is pinned to a full commit SHA (version in the
+#   trailing comment; verified against the GitHub API on 2026-12-15).
+#   Dependabot (github-actions ecosystem) proposes SHA bumps.
+# - pull_request (never pull_request_target): untrusted PR code runs without
+#   secrets. No secrets are referenced anywhere in this workflow; the test
+#   database password below is a throwaway CI-only value.
+# - NO path filters: every push/PR runs every gate, so a change to tests,
+#   build.rs, rust-toolchain.toml, .env.example, workflows, Dockerfile or
+#   charts can never skip the security jobs. (Public repo = unlimited
+#   standard-runner minutes; see ADR-0007.) Require the final "CI gate"
+#   job in branch protection.
+# - Vulnerability policy: MEDIUM or worse blocks (Trivy severity
+#   MEDIUM,HIGH,CRITICAL with ignore-unfixed: false; npm audit
+#   --audit-level=moderate; cargo audit via scripts/check_cargo_audit.py).
+#   See knowledge/security.md.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly re-audit so newly disclosed advisories fail even without commits.
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded PR runs; never cancel a main-branch run mid-flight.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in sync with the Dockerfile base images.
+  RUST_VERSION: "1.100.1"
+  NODE_VERSION: "24.24.0"
+  CARGO_AUDIT_VERSION: "0.23.0"
+  HELM_VERSION: "v4.3.3"
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test, audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        # Same pinned image as docker/Dockerfile and Helm (tag + digest).
+        image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        env:
+          POSTGRES_DB: task_tracker_test
+          POSTGRES_USER: task_tracker
+          POSTGRES_PASSWORD: ci-only-throwaway-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U task_tracker -d task_tracker_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      APP_ENV: testing
+      APP_DEBUG: "false"
+      DB_CONNECTION: postgres
+      DATABASE_URL: postgres://task_tracker:ci-only-throwaway-password@127.0.0.1:5432/task_tracker_test
+      SESSION_DRIVER: database
+      CACHE_STORE: database
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+          rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Cache cargo-audit binary
+        id: cargo-audit-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ env.CARGO_AUDIT_VERSION }}-${{ runner.os }}
+
+      - name: Install cargo-audit (pinned)
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version "$CARGO_AUDIT_VERSION" --locked
+
+      # Fetch once, online; everything after this runs --offline so tests
+      # prove the committed Cargo.lock is complete and self-contained.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --all-targets --all-features --locked --offline -- -D warnings
+
+      - name: Test (offline, against Postgres service)
+        run: cargo test --all-features --locked --offline
+
+      # Needs network for the RustSec advisory DB; deliberately not --offline.
+      # cargo audit exits 1 for ANY vulnerability (incl. low), so capture
+      # its JSON and let the gate script enforce the medium+ policy
+      # (advisories without a CVSS vector fail closed).
+      - name: Dependency audit (RustSec, medium+ blocks)
+        run: |
+          python3 scripts/test_check_cargo_audit.py
+          cargo audit --json > /tmp/cargo-audit.json || true
+          python3 scripts/check_cargo_audit.py /tmp/cargo-audit.json
+
+  frontend:
+    name: Frontend (npm ci, audit, build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (exact lockfile)
+        run: npm ci --no-audit --no-fund
+
+      - name: Dependency audit (moderate+ blocks)
+        run: npm audit --audit-level=moderate
+
+      - name: Offline frontend unit tests
+        run: npm test
+
+      - name: Build assets (Vite -> public/build)
+        run: npm run build
+
+  docker:
+    name: Docker build, Trivy scan, smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [rust, frontend]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build app image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: task-tracker:ci
+          cache-from: type=gha,scope=task-tracker
+          cache-to: type=gha,scope=task-tracker,mode=max
+          provenance: false
+          sbom: false
+          # A cached `apk upgrade` layer would keep already fixed
+          # vulnerabilities in the image; always run it again.
+          no-cache-filters: runtime
+
+      - name: Build database image (no push)
+        run: docker build --pull --no-cache --tag task-tracker-db:ci docker
+
+      - name: Scan app image (Trivy, MEDIUM+ blocks, unfixed included)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: task-tracker:ci
+          format: table
+          severity: MEDIUM,HIGH,CRITICAL
+          # Policy: medium+ blocks even when no fix is available yet.
+          # The remedy is a base-image bump, a documented time-boxed
+          # exception in knowledge/security.md, or not merging.
+          ignore-unfixed: false
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+          vuln-type: os,library
+
+      - name: Scan database image (Trivy, same policy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: task-tracker-db:ci
+          format: table
+          severity: MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+          vuln-type: os,library
+
+      # The documented Compose path, end to end: first start, database roles,
+      # login, saving a task, proxy handling, backup and restore.
+      - name: Smoke test the Compose stack
+        env:
+          APP_IMAGE: task-tracker:ci
+          DB_IMAGE: task-tracker-db:ci
+        run: bash scripts/smoke.sh
+
+  helm:
+    name: Helm lint + template
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Lint chart
+        run: helm lint charts/task-tracker
+
+      - name: Render chart (in-cluster Postgres + ingress)
+        run: |
+          helm template task-tracker charts/task-tracker \
+            --namespace task-tracker \
+            --set ingress.enabled=true \
+            > /tmp/rendered-internal.yaml
+          grep -q "kind: StatefulSet" /tmp/rendered-internal.yaml
+          grep -q "kind: CronJob" /tmp/rendered-internal.yaml
+          grep -q "kind: NetworkPolicy" /tmp/rendered-internal.yaml
+
+      - name: Assert least-privilege secret wiring in renders
+        run: |
+          # db-init copies must not drift.
+          diff docker/db-init.sh charts/task-tracker/files/db-init.sh
+          # App/archive/migration pods must never receive ADMIN_PASSWORD;
+          # only the optional seed Job may. Default render has no seed Job.
+          # (Not `! grep`: bash -e ignores a failing negated command.)
+          if grep -q "ADMIN_PASSWORD" /tmp/rendered-internal.yaml; then
+            echo "ADMIN_PASSWORD leaked into the default render" >&2
+            exit 1
+          fi
+          helm template task-tracker charts/task-tracker \
+            --namespace task-tracker --set seed.enabled=true \
+            > /tmp/rendered-seed.yaml
+          grep -q "ADMIN_PASSWORD" /tmp/rendered-seed.yaml
+          # App connects as the DML role, migrations as the DDL role.
+          grep -q "task_tracker_app:" /tmp/rendered-internal.yaml
+          grep -q "task_tracker_migrator:" /tmp/rendered-internal.yaml
+
+      - name: Refuse an ingress host the app would not answer
+        run: |
+          if helm template task-tracker charts/task-tracker \
+            --set ingress.enabled=true --set config.appUrl=https://other.test; then
+            echo "chart accepted a mismatched ingress host" >&2
+            exit 1
+          fi
+
+      - name: Render chart (external Postgres, no ingress)
+        run: |
+          helm template task-tracker charts/task-tracker \
+            --namespace task-tracker \
+            --set postgresql.enabled=false \
+            > /tmp/rendered-external.yaml
+          if grep -q "kind: StatefulSet" /tmp/rendered-external.yaml; then
+            echo "external mode still renders PostgreSQL" >&2
+            exit 1
+          fi
+          grep -q "DATABASE_URL" /tmp/rendered-external.yaml
+          grep -q "MIGRATOR_DATABASE_URL" /tmp/rendered-external.yaml
+
+  secrets:
+    name: Secret scanning (gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  trivy-fs:
+    name: Trivy filesystem scan (vuln/secret/misconfig, MEDIUM+)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scan repo (Trivy fs, MEDIUM+ blocks, unfixed included)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          severity: MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+          scanners: vuln,secret,misconfig
+          skip-dirs: node_modules,target,public/build
+
+  codeql:
+    name: CodeQL SAST (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Only this job may write code-scanning results; everything else in
+    # this workflow stays contents: read. Public repo: CodeQL is free.
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+      - name: Analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  gate:
+    name: CI gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [rust, frontend, docker, helm, secrets, trivy-fs, codeql]
+    if: always()
+    steps:
+      - name: Require every gate green
+        run: |
+          results="${{ join(needs.*.result, ' ') }}"
+          echo "job results: $results"
+          for r in $results; do
+            if [ "$r" != "success" ]; then
+              echo "a required gate did not succeed" >&2
+              exit 1
+            fi
+          done

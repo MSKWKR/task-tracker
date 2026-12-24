@@ -1,0 +1,57 @@
+Task Tracker is being deployed as {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+
+BEFORE first install, create the Secret out-of-band (never commit it).
+Generate an APP_KEY with the app image first:
+  docker run --rm {{ include "task-tracker.image" . }} key:generate --show
+All passwords: at least 16 characters (admin at least 12), distinct per
+role, URL-safe (letters/digits/-/_). The app refuses to boot in
+production with placeholder/weak secrets.
+
+{{- if .Values.postgresql.enabled }}
+In-cluster PostgreSQL is enabled. Least-privilege roles are converged by
+the db-init hook Job: {{ .Values.postgresql.auth.migratorUsername }} (DDL,
+migrations only) and {{ .Values.postgresql.auth.appUsername }} (DML, app
+only). The bootstrap superuser ({{ .Values.postgresql.auth.username }})
+is used by the postgres container and db-init only.
+Create the Secret with APP_KEY, ADMIN_PASSWORD, POSTGRES_PASSWORD,
+MIGRATOR_PASSWORD and APP_DB_PASSWORD:
+  kubectl -n {{ .Release.Namespace }} create secret generic {{ .Values.secrets.existingSecret }} \
+    --from-literal=APP_KEY='<generated key>' \
+    --from-literal=ADMIN_PASSWORD='<admin password>' \
+    --from-literal=POSTGRES_PASSWORD='<bootstrap password>' \
+    --from-literal=MIGRATOR_PASSWORD='<migrator password>' \
+    --from-literal=APP_DB_PASSWORD='<app role password>'
+{{- else }}
+External PostgreSQL is configured. First create the least-privilege
+roles as your DB admin (see knowledge/deployment.md for the SQL, or run
+charts/task-tracker/files/db-init.sh), then create the Secret with
+APP_KEY, ADMIN_PASSWORD, DATABASE_URL (app role, DML) and
+MIGRATOR_DATABASE_URL (migrator role, DDL):
+  kubectl -n {{ .Release.Namespace }} create secret generic {{ .Values.secrets.existingSecret }} \
+    --from-literal=APP_KEY='<generated key>' \
+    --from-literal=ADMIN_PASSWORD='<admin password>' \
+    --from-literal=DATABASE_URL='postgres://task_tracker_app:<password>@<host>:5432/task_tracker' \
+    --from-literal=MIGRATOR_DATABASE_URL='postgres://task_tracker_migrator:<password>@<host>:5432/task_tracker'
+{{- end }}
+
+Role convergence (internal DB) and migrations run automatically as
+post-install/post-upgrade hook Jobs. Seeding (creates the admin) is a
+one-off Job, disabled by default. For first install:
+  helm -n {{ .Release.Namespace }} upgrade {{ .Release.Name }} <chart> --reuse-values \
+    --set seed.enabled=true --set seed.adminEmail=<your email>
+  kubectl -n {{ .Release.Namespace }} wait --for=condition=complete job/{{ include "task-tracker.fullname" . }}-seed
+Then upgrade once more with --reuse-values --set seed.enabled=false, which
+removes the Job. It is the
+only workload that receives ADMIN_PASSWORD; afterwards you may also
+remove ADMIN_PASSWORD from the Secret and change the password in-app.
+
+Verify:
+  kubectl -n {{ .Release.Namespace }} get pods
+  helm -n {{ .Release.Namespace }} test {{ .Release.Name }}
+{{- if .Values.ingress.enabled }}
+The app should be reachable at {{ .Values.config.appUrl }} once DNS/TLS are in place.
+{{- else }}
+Ingress is disabled. Port-forward to try it:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "task-tracker.fullname" . }} 8080:{{ .Values.service.port }}
+  # then open http://localhost:8080
+{{- end }}

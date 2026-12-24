@@ -1,0 +1,44 @@
+# Secrets — commit .env.example only, never a real .env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Rust
+/target
+**/*.rs.bk
+# NOTE: Cargo.lock IS committed (binary crate; --locked builds depend on it).
+
+# Node / Vite
+node_modules/
+public/build/
+public/hot
+npm-debug.log*
+# NOTE: package-lock.json IS committed (npm ci depends on it).
+
+# Laravel-style runtime state (keep the directory skeleton via .gitkeep)
+storage/logs/*
+storage/framework/cache/data/*
+storage/framework/sessions/*
+storage/framework/views/*
+storage/app/public/*
+bootstrap/cache/*
+!storage/**/.gitkeep
+!bootstrap/cache/.gitkeep
+
+# Local databases / test artifacts
+*.sqlite
+*.sqlite3
+coverage/
+
+# Helm / Kubernetes local overrides (may contain secrets)
+charts/*/values.local.yaml
+*.kubeconfig
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

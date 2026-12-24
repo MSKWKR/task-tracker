@@ -1,0 +1,17 @@
+apiVersion: v2
+name: task-tracker
+description: Portable task tracker — Laravel Rust single binary, Inertia/Vue frontend, PostgreSQL.
+type: application
+# Chart version and app version are independent; bump chart on template changes.
+version: 0.3.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/OWNER/task-tracker
+sources:
+  - https://github.com/OWNER/task-tracker
+maintainers:
+  - name: OWNER
+keywords:
+  - task-tracker
+  - laravel-rust
+  - postgresql

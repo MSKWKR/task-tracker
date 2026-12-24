@@ -1,0 +1,52 @@
+{{- if .Values.seed.enabled }}
+# One-off admin seeding. Enable for first install only, then set
+# seed.enabled=false and delete the Job. This is the only workload that
+# receives ADMIN_PASSWORD.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "task-tracker.fullname" . }}-seed
+  labels:
+    {{- include "task-tracker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: seed
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        {{- include "task-tracker.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: seed
+    spec:
+      serviceAccountName: {{ include "task-tracker.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "task-tracker.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: seed
+          image: {{ include "task-tracker.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- include "task-tracker.retry" (dict "command" "db:seed --force" "attempts" 12) | nindent 10 }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "task-tracker.fullname" . }}
+          env:
+            {{- include "task-tracker.seedSecretEnv" . | nindent 12 }}
+            - name: ADMIN_EMAIL
+              value: {{ .Values.seed.adminEmail | quote }}
+            - name: SEED_EXAMPLES
+              value: {{ .Values.seed.examples | quote }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- include "task-tracker.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            {{- include "task-tracker.volumeMounts" . | nindent 12 }}
+      volumes:
+        {{- include "task-tracker.volumes" . | nindent 8 }}
+{{- end }}

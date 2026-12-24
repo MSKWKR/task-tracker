@@ -1,0 +1,42 @@
+{{- if .Values.ingress.enabled }}
+{{- $appHost := (urlParse .Values.config.appUrl).hostname }}
+{{- range .Values.ingress.hosts }}
+{{- if not (or (eq .host $appHost) (hasSuffix (printf ".%s" $appHost) .host)) }}
+{{- fail (printf "ingress host %q does not belong to config.appUrl %q: the app would answer it with 400 Bad Request" .host $.Values.config.appUrl) }}
+{{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "task-tracker.fullname" . }}
+  labels:
+    {{- include "task-tracker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.ingress.className }}
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- end }}
+  {{- if .Values.ingress.tls }}
+  tls:
+    {{- toYaml .Values.ingress.tls | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "task-tracker.fullname" $ }}
+                port:
+                  name: http
+          {{- end }}
+    {{- end }}
+{{- end }}

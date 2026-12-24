@@ -1,0 +1,35 @@
+# VCS / CI / deployment metadata — never needed inside the image
+.git
+.github
+charts
+knowledge
+Dockerfile
+compose.yaml
+.dockerignore
+.gitignore
+
+# Secrets: never let a local .env into the build context (and thus any layer)
+.env
+.env.*
+!.env.example
+
+# Build artifacts (rebuilt inside the image)
+target
+node_modules
+public/build
+public/hot
+
+# Runtime state
+storage/logs/*
+storage/framework/cache/data/*
+storage/framework/sessions/*
+storage/framework/views/*
+bootstrap/cache/*
+!storage/**/.gitkeep
+!bootstrap/cache/.gitkeep
+
+# Editor / OS noise
+.DS_Store
+.idea
+.vscode
+*.swp

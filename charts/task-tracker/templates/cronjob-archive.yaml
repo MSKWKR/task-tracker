@@ -1,0 +1,52 @@
+{{- if .Values.archive.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "task-tracker.fullname" . }}-archive
+  labels:
+    {{- include "task-tracker.labels" . | nindent 4 }}
+    app.kubernetes.io/component: archive
+spec:
+  schedule: {{ .Values.archive.schedule | quote }}
+  timeZone: {{ .Values.archive.timeZone | quote }}
+  concurrencyPolicy: {{ .Values.archive.concurrencyPolicy }}
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.archive.backoffLimit }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            {{- include "task-tracker.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: archive
+        spec:
+          serviceAccountName: {{ include "task-tracker.serviceAccountName" . }}
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- include "task-tracker.podSecurityContext" . | nindent 12 }}
+          containers:
+            - name: archive
+              image: {{ include "task-tracker.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              {{- include "task-tracker.retry" (dict "command" "tasks:archive" "attempts" 12) | nindent 14 }}
+              envFrom:
+                - configMapRef:
+                    name: {{ include "task-tracker.fullname" . }}
+              env:
+                {{- include "task-tracker.appSecretEnv" . | nindent 16 }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              securityContext:
+                {{- include "task-tracker.containerSecurityContext" . | nindent 16 }}
+              volumeMounts:
+                {{- include "task-tracker.volumeMounts" . | nindent 16 }}
+          volumes:
+            {{- include "task-tracker.volumes" . | nindent 12 }}
+{{- end }}
